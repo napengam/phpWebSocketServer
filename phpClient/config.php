@@ -7,7 +7,7 @@ return [
     'ssl' => [
         'verify_peer'       => false,
         'verify_peer_name'  => false, // false in dev, true in production
-        'allow_self_signed' => $developsystem,  // true in dev, false in production
+        'allow_self_signed' => $true,  // true in dev, false in production
         'cafile'            => '',
     ]
 ];
