@@ -4,28 +4,20 @@ include __DIR__ . "/websocketCore.php";
 
 class websocketPhp extends websocketCore {
 
-    public $uuid = '', $connected = false, $chunkSize = 0; // 6 * 1024;
-
-    //private $socketMaster;
+    public $uuid = '', $fromUUID = '', $connected = false, $chunkSize = 0; // 6 * 1024;
 
     function __construct($Address, $myIdent = '') {
-       
-        if (parent::__construct($Address, $myIdent)) {
-
-            $buff = fread($this->socketMaster, 1024); // wait for ACK       
-            $buff = $this->decodeFromServer($buff);
-            $json = json_decode($buff);
-             if (!isset($json->opcode)) {
-                $this->connected = false;
-                return;
-            }
-            if ($json->opcode != 'ready') {
-                $this->connected = false;
-                return;
-            }
-            $this->fromUUID = $json->uuid; // assigned by server to this script
-            $this->ident = $myIdent; // ident of other client
+        if (!parent::__construct($Address, $myIdent)) {
+            return;
         }
+        $json = json_decode($this->readSocket());
+        if (!isset($json->opcode) || $json->opcode !== 'ready') {
+            $this->connected = false;
+            return;
+        }
+        $this->fromUUID = $json->uuid; // assigned by server to this script
+        $this->ident = $myIdent; // ident of other client
+        $this->connected = true;
     }
 
     final function broadcast($message) {
@@ -48,25 +40,22 @@ class websocketPhp extends websocketCore {
             return;
         }
         $json = json_encode((object) $msg, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_NUMERIC_CHECK);
-        $len = mb_strlen($json);
+        $len = strlen($json);
 
-        if ($len > $this->chunkSize && $this->chunkSize > 0) {
-
-            $nChunks = floor($len / $this->chunkSize);
-            if ($this->writeWait('bufferON')) {
-                for ($i = 0, $j = 0; $i < $nChunks; $i++, $j += $this->chunkSize) {
-                    if ($this->writeWait(mb_substr($json, $j, $j + $this->chunkSize)) === false) {
-                        break;
-                    }
-                }
-            }
-            if ($len % $this->chunkSize > 0) {
-                $this->writeWait(mb_substr($json, $j, $j + $len % $this->chunkSize));
-            }
-            $this->writeWait('bufferOFF');
-        } else {
+        if ($this->chunkSize <= 0 || $len <= $this->chunkSize) {
             $this->writeWait($json);
+            return;
         }
+
+        if ($this->writeWait('bufferON') === false) {
+            return;
+        }
+        for ($j = 0; $j < $len; $j += $this->chunkSize) {
+            if ($this->writeWait(substr($json, $j, $this->chunkSize)) === false) {
+                return;
+            }
+        }
+        $this->writeWait('bufferOFF');
     }
 
     final function writeWait($m) {
@@ -74,9 +63,8 @@ class websocketPhp extends websocketCore {
             return false;
         }
         $this->writeSocket($m);
-        $buff = $this->readSocket(); // wait for ACK
-        $ack = json_decode($buff);
-        if ($ack->opcode != 'next') {
+        $ack = json_decode((string) $this->readSocket());
+        if (!isset($ack->opcode) || $ack->opcode !== 'next') {
             $this->silent();
             return false;
         }

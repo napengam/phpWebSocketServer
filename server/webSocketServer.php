@@ -12,6 +12,9 @@ class webSocketServer {
             $bufferLength = 40960,
             $bufferChunk = 8192,
             $maxBufferSize = 5242880, // Maximum total buffer limit (5 MB) per client
+            $maxHandshakeSize = 16384,
+            $handshakeTimeout = 5,
+            $maxWriteBuffer = 5242880,
             $errorReport = E_ALL,
             $timeLimit = 0,
             $implicitFlush = true,
@@ -19,7 +22,9 @@ class webSocketServer {
             $clientIPs = [],
             $maxPerIP = 0, // 0 = unlimited
             $allowedIP = [],
+            $trustedProxies = ['127.0.0.1', '::1'],
             $allowedOrigins = [], // e.g., ['https://example.com']
+            $phpClientSecret = 'abc123',
             $opcode = 1,
             $pingInterval = 0,
             $maxChunks = 100,
@@ -33,6 +38,7 @@ class webSocketServer {
             $socketMaster,
             $allApps = [],
             $serverSecret,
+            $writeBuffers = [],
             $running = true;
 
     function __construct($Address, $logger, $certFile = '', $pkFile = '') {
@@ -41,44 +47,45 @@ class webSocketServer {
         $errstr = '';
         $this->logging = $logger;
         $this->token = bin2hex(random_bytes(8));
-        $this->serverSecret = random_bytes(32); // Cryptographic secret for HMAC checks
+        $this->serverSecret = random_bytes(32);
 
         $context = stream_context_create();
         $Port = '';
+        $secure = $this->isSecure($Address, $Port);
+        if ($Port === '') {
+            $Port = '80';
+        }
+        $this->Address = $Address;
+        $this->Port = $Port;
 
-        // Determine if direct SSL termination by PHP is enabled and valid cert files exist
-        if ($this->isSecure($Address, $Port) && !empty($certFile) && !empty($pkFile) && file_exists($certFile) && file_exists($pkFile)) {
-
+        if ($secure && !empty($certFile) && !empty($pkFile) && file_exists($certFile) && file_exists($pkFile)) {
             $develop = GetAllConfig::load()['develop']['developsystem'] ?? false;
-            // Configure TLS context options for direct PHP SSL handling
             stream_context_set_option($context, 'ssl', 'local_cert', $certFile);
             stream_context_set_option($context, 'ssl', 'local_pk', $pkFile);
             stream_context_set_option($context, 'ssl', 'verify_peer', false);
             stream_context_set_option($context, 'ssl', 'verify_peer_name', false);
             stream_context_set_option($context, 'ssl', 'allow_self_signed', $develop);
             stream_context_set_option($context, 'ssl', 'crypto_method', STREAM_CRYPTO_METHOD_TLSv1_2_SERVER | STREAM_CRYPTO_METHOD_TLSv1_3_SERVER);
-
             $this->isSSL = true;
         } else {
-            // Pass-Through Mode: PHP operates over plain TCP (Reverse Proxy like Nginx handles SSL)
             $this->isSSL = false;
         }
 
-        // Always bind stream_socket_server over tcp:// stream transport regardless of TLS mode
         $usingSSL = 'tcp://';
-        $socket = stream_socket_server("$usingSSL$Address:$Port", $errno, $errstr, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $context);
+        $socket = @stream_socket_server("$usingSSL$Address:$Port", $errno, $errstr, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $context);
+
+        if (!$socket) {
+            $this->Log("Error $errno creating stream: $errstr");
+            openlog('websock', LOG_PID, LOG_USER);
+            syslog(LOG_ERR, "Error $errno creating stream: $errstr with $usingSSL$Address:$Port");
+            closelog();
+            exit(1);
+        }
 
         $modeNotice = $this->isSSL ? "Direct PHP TLS Enabled" : "Pass-Through / Plain TCP Mode";
         $this->Log("Server initialized on " . PHP_OS . " ($modeNotice) at $Address:$Port");
 
-        if (!$socket) {
-            $this->Log("Error $errno creating stream: $errstr", true);
-            openlog('websock', LOG_PID, LOG_USER);
-            syslog(LOG_ERR, "Error $errno creating stream: $errstr with $usingSSL$Address:$Port");
-            closelog();
-            exit;
-        }
-
+        stream_set_blocking($socket, false);
         $this->Sockets[intval($socket)] = $socket;
         $this->socketMaster = $socket;
 
@@ -94,7 +101,6 @@ class webSocketServer {
             ob_implicit_flush();
         }
 
-        // Enable graceful shutdown OS signals (Linux/Unix CLI)
         if (function_exists('pcntl_signal')) {
             pcntl_async_signals(true);
             pcntl_signal(SIGINT, [$this, 'stop']);
@@ -105,9 +111,16 @@ class webSocketServer {
     public function stop() {
         $this->Log("Shutting down server gracefully...");
         $this->running = false;
-        foreach ($this->Sockets as $socket) {
-            $this->Close($socket);
+        foreach ($this->Sockets as $id => $socket) {
+            if ($socket === $this->socketMaster) {
+                continue;
+            }
+            $this->Close($id);
         }
+        if (is_resource($this->socketMaster)) {
+            @fclose($this->socketMaster);
+        }
+        unset($this->Sockets[intval($this->socketMaster)]);
     }
 
     private function isSecure(&$Address, &$port) {
@@ -141,18 +154,15 @@ class webSocketServer {
 
         $ipport = trim($ipport);
 
-        // IPv6 mit Port: [2001:db8::1]:8080
         if (preg_match('/^\[([a-fA-F0-9:]+)\]:(\d+)$/', $ipport, $matches)) {
             return (object) ['ip' => $matches[1], 'port' => (int) $matches[2]];
         }
 
-        // Reine IPv6-Adresse (in Klammern oder ohne): [::1] oder ::1
         $cleanIp = trim($ipport, '[]');
         if (filter_var($cleanIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
             return (object) ['ip' => $cleanIp, 'port' => 0];
         }
 
-        // IPv4 mit Port oder Host:Port (127.0.0.1:8080)
         $lastColon = strrpos($ipport, ':');
         if ($lastColon !== false) {
             $ip = substr($ipport, 0, $lastColon);
@@ -160,7 +170,6 @@ class webSocketServer {
             return (object) ['ip' => $ip, 'port' => $port];
         }
 
-        // Reine IPv4 oder Hostname ohne Port
         return (object) ['ip' => $ipport, 'port' => 0];
     }
 
@@ -171,50 +180,65 @@ class webSocketServer {
             $this->Log("Registered resource : $appName");
         }
 
-        $pendingSSL = []; // Tracks pending TLS negotiations: [SocketID => startTime]
+        $pendingSSL = [];
         $startTime = time();
 
         while ($this->running) {
             $socketArrayRead = $this->Sockets;
-            $socketArrayWrite = NULL;
-            $socketArrayExceptions = NULL;
+            $socketArrayWrite = [];
+            foreach ($this->writeBuffers as $wid => $wbuf) {
+                if ($wbuf !== '' && isset($this->Sockets[$wid])) {
+                    $socketArrayWrite[$wid] = $this->Sockets[$wid];
+                }
+            }
+            $socketArrayWrite = $socketArrayWrite ?: null;
+            $socketArrayExceptions = null;
 
             $ncon = @stream_select($socketArrayRead, $socketArrayWrite, $socketArrayExceptions, 1, 0);
 
             if ($ncon === false) {
-                // Interrupted by signal or system event
                 continue;
             }
 
-            // 1. TIMEOUT CHECK FOR STALLED / SLOW-CLIENT TLS HANDSHAKES
             $currentTime = time();
+
             foreach ($pendingSSL as $pSocketID => $pStartTime) {
-                if ($currentTime - $pStartTime > 3) { // 3-second grace period
+                if ($currentTime - $pStartTime > 3) {
                     $this->Log("Dropping socket #$pSocketID: TLS handshake timeout.");
-                    if (isset($this->Sockets[$pSocketID])) {
-                        @fclose($this->Sockets[$pSocketID]);
-                    }
-                    unset($this->Sockets[$pSocketID], $this->Clients[$pSocketID], $pendingSSL[$pSocketID]);
+                    unset($pendingSSL[$pSocketID]);
+                    $this->Close($pSocketID);
                 }
             }
 
-            // Handle idle ping interval
-            if ($ncon === 0) {
-                if ($this->pingInterval > 0 && (time() - $startTime) > $this->pingInterval) {
-                    if ($this->pingClients()) {
-                        $this->Log("Ping Clients");
-                    }
-                    $startTime = time();
+            foreach ($this->Clients as $cid => $c) {
+                if (!$c->Handshake && !isset($pendingSSL[$cid]) && $currentTime - $c->timeCreated > $this->handshakeTimeout) {
+                    $this->Log("Dropping socket #$cid: handshake timeout.");
+                    $this->Close($cid);
                 }
+            }
+
+            if ($this->pingInterval > 0 && ($currentTime - $startTime) > $this->pingInterval) {
+                if ($this->pingClients()) {
+                    $this->Log("Ping Clients");
+                }
+                $startTime = $currentTime;
+            }
+
+            if ($ncon === 0) {
                 continue;
+            }
+
+            if (is_array($socketArrayWrite)) {
+                foreach ($socketArrayWrite as $wid => $wsock) {
+                    $this->flushWriteBuffer($wid);
+                }
             }
 
             foreach ($socketArrayRead as $Socket) {
                 $SocketID = intval($Socket);
 
-                // 2. ACCEPT NEW INCOMING TCP CONNECTIONS
                 if ($Socket === $this->socketMaster) {
-                    $clientSocket = @stream_socket_accept($Socket);
+                    $clientSocket = @stream_socket_accept($Socket, 0);
                     if (!is_resource($clientSocket)) {
                         $this->Log("Connection could not be established");
                         continue;
@@ -225,7 +249,6 @@ class webSocketServer {
                     $ipport = stream_socket_get_name($clientSocket, true);
                     $ip = $this->extractIPort($ipport);
 
-                    // Initialize client metadata container right away
                     $this->Clients[$SocketID] = (object) [
                                 'ID' => $SocketID,
                                 'uuid' => '',
@@ -235,31 +258,34 @@ class webSocketServer {
                                 'timeCreated' => time(),
                                 'app' => NULL,
                                 'ip' => $ip->ip ?? '0.0.0.0',
+                                'peerIp' => $ip->ip ?? '0.0.0.0',
                                 'fyi' => '',
                                 'ident' => '',
                                 'allowremote' => 'no',
                                 'expectPong' => false,
+                                'counted' => false,
                                 'headers' => []
                     ];
                     $this->Sockets[$SocketID] = $clientSocket;
+                    $this->writeBuffers[$SocketID] = '';
+                    $this->cleanupFrameBuffers($SocketID);
 
                     if ($this->isSSL) {
-                        $pendingSSL[$SocketID] = time(); // Register for non-blocking TLS negotiation
+                        $pendingSSL[$SocketID] = time();
                     }
 
                     $this->Log("New client connecting from $ipport on socket #$SocketID");
                     continue;
                 }
 
-                // 3. NEGOTIATE NON-BLOCKING TLS HANDSHAKE
                 if (isset($pendingSSL[$SocketID])) {
                     $socket = $this->Sockets[$SocketID] ?? null;
                     if (!is_resource($socket)) {
-                        unset($this->Sockets[$SocketID], $this->Clients[$SocketID], $pendingSSL[$SocketID]);
+                        unset($pendingSSL[$SocketID]);
+                        $this->Close($SocketID);
                         continue;
                     }
 
-                    // Leert vorherige OpenSSL-Fehler
                     while (openssl_error_string() !== false) {
                         
                     }
@@ -285,16 +311,14 @@ class webSocketServer {
                         $errDetail = !empty($sslErrors) ? implode("\r\n", $sslErrors) : ($errLast['message'] ?? 'Unknown OpenSSL error / Client sent non-SSL data');
 
                         $this->Log("SSL/TLS Handshake failed on socket #$SocketID: $errDetail");
-                        @fclose($socket);
-                        unset($this->Sockets[$SocketID], $this->Clients[$SocketID], $pendingSSL[$SocketID]);
+                        unset($pendingSSL[$SocketID]);
+                        $this->Close($SocketID);
                         continue;
                     }
 
-                    // $cryptoResult === 0: Handshake noch nicht abgeschlossen (Non-Blocking)
                     continue;
                 }
 
-                // 4. READ & PROCESS WEBSOCKET / HTTP HANDSHAKE DATA
                 if (!isset($this->Clients[$SocketID])) {
                     continue;
                 }
@@ -309,11 +333,17 @@ class webSocketServer {
                         $message = $frame['data'];
 
                         if ($this->extractMessage($SocketID, $opcode, $message) === false) {
+                            if (!isset($this->Clients[$SocketID])) {
+                                break;
+                            }
                             continue;
                         }
 
                         if (($opcode === 1 || $opcode === 2) && $Client->app !== NULL) {
                             $Client->app->onData($SocketID, $message);
+                            if (!isset($this->Clients[$SocketID])) {
+                                break;
+                            }
                             $this->Write($SocketID, json_encode((object) [
                                                 'opcode' => 'next',
                                                 'fyi' => $Client->fyi
@@ -323,37 +353,49 @@ class webSocketServer {
                     continue;
                 }
 
-                // HTTP WebSocket Handshake reading
-                $dataBuffer = fread($Socket, $this->bufferLength);
+                $dataBuffer = fread($Socket, $this->bufferChunk);
 
-                if ($dataBuffer === false || strlen($dataBuffer) === 0) {
+                if ($dataBuffer === false || ($dataBuffer === '' && feof($Socket))) {
                     $this->onError($SocketID, "Client disconnected by Server - TCP connection lost");
                     $this->Close($Socket);
                     continue;
                 }
+                if ($dataBuffer === '') {
+                    continue;
+                }
 
-                // Accumulate buffer to support non-blocking fragmented HTTP requests
                 $Client->handshakeBuffer .= $dataBuffer;
 
-                if (strlen($Client->handshakeBuffer) >= $this->bufferChunk) {
-                    $this->onError($SocketID, "Client payload chunk limit exceeded");
+                $headerEnd = strpos($Client->handshakeBuffer, "\r\n\r\n");
+                if ($headerEnd === false) {
+                    if (strlen($Client->handshakeBuffer) >= $this->maxHandshakeSize) {
+                        $this->onError($SocketID, "Client handshake size limit exceeded");
+                        $this->Close($Socket);
+                    }
+                    continue;
+                }
+                if ($headerEnd > $this->maxHandshakeSize) {
+                    $this->onError($SocketID, "Client handshake size limit exceeded");
                     $this->Close($Socket);
                     continue;
                 }
 
-                // Wait until full HTTP headers (\r\n\r\n) are available before executing Handshake
-                if (strpos($Client->handshakeBuffer, "\r\n\r\n") === false) {
+                $rest = substr($Client->handshakeBuffer, $headerEnd + 4);
+                $head = substr($Client->handshakeBuffer, 0, $headerEnd + 4);
+
+                if ($this->Handshake($Socket, $head) === false) {
+                    if (isset($this->Clients[$SocketID])) {
+                        $this->onError($SocketID, "Client handshake false");
+                        $this->Close($Socket);
+                    }
                     continue;
                 }
 
-                if ($this->Handshake($Socket, $Client->handshakeBuffer) === false) {
-                    $this->onError($SocketID, "Client handshake false");
-
-                    $this->Close($Socket);
-                    continue;
+                $Client->handshakeBuffer = '';
+                if ($rest !== '') {
+                    $this->buffers[$SocketID] = $rest;
                 }
 
-                // Resolve real IP now that headers are fully parsed
                 $Client->ip = $this->getRealClientIP($SocketID);
 
                 if ($this->specificChecks($SocketID) === false) {
@@ -382,17 +424,21 @@ class webSocketServer {
             return false;
         }
 
+        $SocketID = intval($Socket);
+
+        if (isset($this->Clients[$SocketID])) {
+            $this->onClose($SocketID);
+        }
+
         if (is_resource($Socket)) {
             @stream_socket_shutdown($Socket, STREAM_SHUT_RDWR);
             @fclose($Socket);
         }
 
-        $SocketID = intval($Socket);
-        $this->onClose($SocketID);
-
         if (isset($this->Clients[$SocketID])) {
-            if ($this->maxPerIP > 0 && $this->Clients[$SocketID]->clientType === 'websocket') {
-                $ip = $this->Clients[$SocketID]->ip;
+            $client = $this->Clients[$SocketID];
+            if ($client->counted) {
+                $ip = $client->ip;
                 if (isset($this->clientIPs[$ip])) {
                     $this->clientIPs[$ip]->count--;
                     if ($this->clientIPs[$ip]->count <= 0) {
@@ -403,7 +449,8 @@ class webSocketServer {
             unset($this->Clients[$SocketID]);
         }
 
-        unset($this->Sockets[$SocketID]);
+        $this->cleanupFrameBuffers($SocketID);
+        unset($this->Sockets[$SocketID], $this->writeBuffers[$SocketID]);
         return $SocketID;
     }
 
@@ -411,9 +458,9 @@ class webSocketServer {
         $client = $this->Clients[$SocketID];
         $this->opcode = 1;
 
-        if ($opcode === 10) { // Pong
+        if ($opcode === 10) {
             if ($client->expectPong === false) {
-                $this->Log("Unsolicited Pong frame received from socket #$SocketID $message");
+                $this->Log("Unsolicited Pong frame received from socket #$SocketID");
             } else {
                 $this->Log("Expected Pong frame received from socket #$SocketID");
                 $client->expectPong = false;
@@ -421,14 +468,17 @@ class webSocketServer {
             return false;
         }
 
-        if ($opcode === 9) { // Ping
+        if ($opcode === 9) {
             $this->Log("Ping frame received from socket #$SocketID");
             $this->sendPong($SocketID, $message);
             return false;
         }
 
-        if ($opcode === 8) { // Connection Close Frame
+        if ($opcode === 8) {
             $this->Log("Connection Close frame received from socket #$SocketID");
+            $code = strlen($message) >= 2 ? unpack('n', substr($message, 0, 2))[1] : 1000;
+            $this->sendCloseFrame($SocketID, $code);
+            $this->flushWriteBuffer($SocketID);
             $this->Close($SocketID);
             return false;
         }
@@ -436,27 +486,39 @@ class webSocketServer {
         return true;
     }
 
-    public final function Write($SocketID, $message) {
+    public final function Write($SocketID, $message, $opcode = null) {
         if (!isset($this->Sockets[$SocketID]) || !is_resource($this->Sockets[$SocketID])) {
             return false;
         }
-        $m = $this->Encode($message);
+        $m = $this->Encode($message, $opcode);
+        $this->writeBuffers[$SocketID] = ($this->writeBuffers[$SocketID] ?? '') . $m;
 
-        $totalBytes = strlen($m);
-        $writtenBytes = 0;
-
-        while ($writtenBytes < $totalBytes) {
-            $result = @fwrite($this->Sockets[$SocketID], substr($m, $writtenBytes));
-            if ($result === false || $result === 0) {
-                // Fixed: Disconnect clients on mid-write failure to prevent stream corruption
-                $this->Log("Write error on socket #$SocketID - Closing broken socket");
-                $this->Close($SocketID);
-                return false;
-            }
-            $writtenBytes += $result;
+        if (strlen($this->writeBuffers[$SocketID]) > $this->maxWriteBuffer) {
+            $this->Log("Write buffer limit exceeded on socket #$SocketID - Closing");
+            $this->Close($SocketID);
+            return false;
         }
 
-        return $writtenBytes;
+        return $this->flushWriteBuffer($SocketID) === false ? false : strlen($m);
+    }
+
+    private function flushWriteBuffer($SocketID) {
+        $buf = $this->writeBuffers[$SocketID] ?? '';
+        if ($buf === '') {
+            return true;
+        }
+        $socket = $this->Sockets[$SocketID] ?? null;
+        if (!is_resource($socket)) {
+            return false;
+        }
+        $result = @fwrite($socket, $buf);
+        if ($result === false || ($result === 0 && feof($socket))) {
+            $this->Log("Write error on socket #$SocketID - Closing broken socket");
+            $this->Close($SocketID);
+            return false;
+        }
+        $this->writeBuffers[$SocketID] = (string) substr($buf, $result);
+        return true;
     }
 
     public final function feedback($packet) {
@@ -474,41 +536,39 @@ class webSocketServer {
     }
 
     public final function broadCast($SocketID, $M) {
-        foreach ($this->Clients as &$client) {
-            if ($client->clientType === 'websocket') {
-                if ($SocketID == $client->ID) {
-                    continue;
-                }
-                if (isset($this->Sockets[$client->ID])) {
-                    $this->Write($client->ID, $M);
-                }
+        foreach ($this->Clients as $id => $client) {
+            if ($client->clientType !== 'websocket' || !$client->Handshake) {
+                continue;
+            }
+            if ($SocketID == $client->ID) {
+                continue;
+            }
+            if (isset($this->Sockets[$client->ID])) {
+                $this->Write($client->ID, $M);
             }
         }
         return;
     }
 
     public final function pingClients() {
-        $this->opcode = 9;
         $m = json_encode((object) ['opcode' => 'PING']);
         $nw = false;
 
-        foreach ($this->Clients as $SocketID => &$client) {
-            if ($client->clientType === 'websocket') {
-                // Fixed: Evict dead connections that failed to answer the previous PING
-                if ($client->expectPong === true) {
-                    $this->Log("Socket #$SocketID timed out (No PONG received). Closing.");
-                    $this->Close($SocketID);
-                    continue;
-                }
-
-                if (isset($this->Sockets[$client->ID])) {
-                    $this->Write($client->ID, $m);
-                    $client->expectPong = true;
-                    $nw = true;
-                }
+        foreach ($this->Clients as $SocketID => $client) {
+            if ($client->clientType !== 'websocket' || !$client->Handshake) {
+                continue;
+            }
+            if ($client->expectPong === true) {
+                $this->Log("Socket #$SocketID timed out (No PONG received). Closing.");
+                $this->Close($SocketID);
+                continue;
+            }
+            if (isset($this->Sockets[$client->ID])) {
+                $this->Write($client->ID, $m);
+                $client->expectPong = true;
+                $nw = true;
             }
         }
-        $this->opcode = 1;
 
         return $nw;
     }
@@ -532,18 +592,19 @@ class webSocketServer {
 
         $Client = $this->Clients[$SocketID];
 
-        if (!empty($Client->headers['x-forwarded-for'])) {
+        if (!empty($Client->headers['x-forwarded-for']) && in_array($Client->peerIp, $this->trustedProxies, true)) {
             $forwardedIps = explode(',', $Client->headers['x-forwarded-for']);
-            return trim($forwardedIps[0]);
+            $ip = trim($forwardedIps[0]);
+            return filter_var($ip, FILTER_VALIDATE_IP) ? $ip : $Client->peerIp;
         }
 
-        return $Client->ip;
+        return $Client->peerIp;
     }
 
     private function specificChecks($SocketID) {
         $Client = $this->Clients[$SocketID];
 
-        if (!empty($this->allowedOrigins)) {
+        if (!empty($this->allowedOrigins) && $Client->clientType !== 'php') {
             $origin = $Client->headers['origin'] ?? null;
             if ($origin === null || !in_array($origin, $this->allowedOrigins, true)) {
                 $this->Log("$SocketID, Rejected missing or invalid origin: " . ($origin ?? 'NONE'));
@@ -551,31 +612,38 @@ class webSocketServer {
                 return false;
             }
         }
+
         if ($Client->app === NULL) {
             $this->Log("Application incomplete or does not exist; Telling Client to disconnect on #$SocketID");
-            $msg = (object) ['opcode' => 'close'];
-            $this->Write($SocketID, json_encode($msg));
+            $this->Write($SocketID, json_encode((object) ['opcode' => 'close']));
             $this->Close($SocketID);
             return false;
         }
 
-        if ($this->maxClients > 0 && count($this->Clients) > $this->maxClients) {
-            $msg = "Too many connections";
-            $this->Log("$SocketID, $msg");
-            $this->Write($SocketID, json_encode((object) ['opcode' => 'close', 'error' => $msg]));
-            $this->Close($SocketID);
-            return false;
+        if ($this->maxClients > 0) {
+            $active = 0;
+            foreach ($this->Clients as $c) {
+                if ($c->Handshake) {
+                    $active++;
+                }
+            }
+            if ($active > $this->maxClients) {
+                $msg = "Too many connections";
+                $this->Log("$SocketID, $msg");
+                $this->Write($SocketID, json_encode((object) ['opcode' => 'close', 'error' => $msg]));
+                $this->Close($SocketID);
+                return false;
+            }
         }
 
-        if ($this->maxPerIP > 0 && $this->Clients[$SocketID]->clientType === 'websocket') {
-            $ip = $Client->ip;
-            if (!isset($this->clientIPs[$ip])) {
-                $this->clientIPs[$ip] = (object) [
-                            'SocketId' => $SocketID,
-                            'count' => 1
-                ];
-            } else {
+        if ($Client->clientType === 'websocket') {
+            if ($this->maxPerIP > 0) {
+                $ip = $Client->ip;
+                if (!isset($this->clientIPs[$ip])) {
+                    $this->clientIPs[$ip] = (object) ['SocketId' => $SocketID, 'count' => 0];
+                }
                 $this->clientIPs[$ip]->count++;
+                $Client->counted = true;
                 if ($this->clientIPs[$ip]->count > $this->maxPerIP) {
                     $msg = "Too many connections from: $ip";
                     $this->Log("$SocketID, $msg");
@@ -584,10 +652,10 @@ class webSocketServer {
                     return false;
                 }
             }
-        } else if (count($this->allowedIP) > 0 && $this->Clients[$SocketID]->clientType !== 'websocket') {
-            if (!in_array($Client->ip, $this->allowedIP, true)) {
+        } elseif (count($this->allowedIP) > 0) {
+            if (!in_array($Client->peerIp, $this->allowedIP, true)) {
+                $this->Log("$SocketID, No connection allowed from: " . $Client->peerIp);
                 $this->Close($SocketID);
-                $this->Log("$SocketID, No connection allowed from: " . $Client->ip);
                 return false;
             }
         }
